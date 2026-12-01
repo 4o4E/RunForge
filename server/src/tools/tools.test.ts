@@ -14,7 +14,13 @@ import { grepTool } from './grep.js';
 import { truncateFetchText } from './webFetch.js';
 import { getTool, runTool, toolSchemas } from './registry.js';
 import { shellExecTool, shellPollTool } from './managedShell.js';
-import { ShellManager, shellManager } from '../shell/manager.js';
+import {
+  clampShellTimeoutMs,
+  DEFAULT_HARD_TIMEOUT_MS,
+  MAX_SHELL_TIMEOUT_MS,
+  ShellManager,
+  shellManager,
+} from '../shell/manager.js';
 import { shellBus } from '../shell/bus.js';
 import { store as shellStore } from '../store/index.js';
 import type { AgentEvent } from '../agent/types.js';
@@ -403,7 +409,7 @@ test('shell_poll waits once for a real background command and reads beyond the f
   }
 });
 
-test('foreground shell remains inside the tool after a tiny observation timeout', { timeout: 5000 }, async (t) => {
+test('foreground shell remains inside the tool until completion while UI poll stays non-blocking', { timeout: 5000 }, async (t) => {
   const initialAbortListeners = getEventListeners(t.signal, 'abort').length;
   const thread = await shellStore.createThread(TEST_SCOPE);
   const settings = normalizeToolSettings({ workspaceRoot: dir, sandbox: 'off', shellUseHostPath: true });
@@ -412,7 +418,7 @@ test('foreground shell remains inside the tool after a tiny observation timeout'
   const ready = shellOutputWait(thread.id, 'foreground-ready', t.signal);
   let settled = false;
   const executing = shellTool.run({
-    timeout_ms: 1,
+    timeout_ms: 5000,
     command: `printf 'foreground-ready\\n'; while [ ! -f '${gate}' ]; do sleep 0.01; done; printf 'foreground-final-output\\n'`,
   }, { scope: TEST_SCOPE, settings, threadId: thread.id, abortSignal: t.signal }).then((result) => { settled = true; return text(result); });
   try {
@@ -573,4 +579,42 @@ test('canceling a foreground shell_exec drains only its own command before propa
     await shellManager.kill(TEST_SCOPE, unrelated.command.id, 'test_cleanup');
     await shellManager.wait(TEST_SCOPE, unrelated.command.id);
   }
+});
+
+test('shell default timeout is 120s, honors explicit timeout_ms without 10m/30m floor, and caps at 60m', { timeout: 5000 }, async (t) => {
+  assert.equal(DEFAULT_HARD_TIMEOUT_MS, 120_000);
+  assert.equal(MAX_SHELL_TIMEOUT_MS, 3_600_000);
+  assert.equal(clampShellTimeoutMs(null, DEFAULT_HARD_TIMEOUT_MS), 120_000);
+  assert.equal(clampShellTimeoutMs(9_999_999, DEFAULT_HARD_TIMEOUT_MS), 3_600_000);
+
+  const thread = await shellStore.createThread(TEST_SCOPE);
+  const settings = normalizeToolSettings({ workspaceRoot: dir, sandbox: 'off', shellUseHostPath: true });
+  const result = text(await shellTool.run({
+    timeout_ms: 250,
+    command: `printf 'short-timeout-check\\n'; while :; do sleep 0.01; done`,
+  }, { scope: TEST_SCOPE, settings, threadId: thread.id, abortSignal: t.signal }));
+  assert.match(result, /status: timed_out/);
+  assert.match(result, /short-timeout-check/);
+  assert.match(result, /已超过硬超时/);
+});
+
+test('shell redacts bare sensitive runtimeEnv values printed to stdout', { timeout: 5000 }, async (t) => {
+  const thread = await shellStore.createThread(TEST_SCOPE);
+  const settings = normalizeToolSettings({ workspaceRoot: dir, sandbox: 'off', shellUseHostPath: true });
+  const token = 'bot_work_secret_value_987654321';
+  const result = text(await shellTool.run({
+    command: `printf 'bare=%s base=%s\\n' "$BOT_WORK_TOKEN" "$BOT_API_BASE"`,
+  }, {
+    scope: TEST_SCOPE,
+    settings,
+    threadId: thread.id,
+    env: {
+      BOT_API_BASE: 'http://bot.ubuntu.lan:18080/api/agent/v1',
+      BOT_WORK_TOKEN: token,
+    },
+    abortSignal: t.signal,
+  }));
+  assert.equal(result.includes(token), false);
+  assert.match(result, /bare=\[redacted\]/);
+  assert.match(result, /base=http:\/\/bot\.ubuntu\.lan:18080\/api\/agent\/v1/);
 });

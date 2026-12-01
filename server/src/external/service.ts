@@ -26,6 +26,7 @@ import { MAX_EXTERNAL_ARTIFACT_BYTES } from './artifactProtocol.js';
 import { deletionGate } from '../deletion/gate.js';
 import { abortRunExecution, notifyRunActivity } from '../agent/executionControl.js';
 import { DeleteConflictError } from '../store/types.js';
+import { clearRunRuntimeEnv, setRunRuntimeEnv } from './runtimeEnv.js';
 
 function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
@@ -240,12 +241,17 @@ export class ExternalCommandService {
         const scope = { tenantId: access.caller.tenantId, userId: canceled.executionUserId };
         await this.cancelRunShells(scope, canceled.response.runId).catch(() => {});
         abortRunExecution(canceled.response.runId);
+      } else if (!canceled.replayed && canceled.response.status === 'canceled') {
+        clearRunRuntimeEnv(canceled.response.runId);
       }
       return canceled.response;
     }
     if (command.operation === 'run.append' && command.delivery === 'next_step') {
       if (command.toolLoading) {
         throw new ExternalApiError(400, 'TOOL_LOADING_IMMUTABLE', 'next_step 不能修改当前 run 的工具加载策略');
+      }
+      if (command.runtimeEnv && Object.keys(command.runtimeEnv).length > 0) {
+        throw new ExternalApiError(400, 'RUNTIME_ENV_IMMUTABLE', 'next_step 不能修改当前 run 的运行环境变量');
       }
       const appended = await this.repository.appendNextStep(access, {
         idempotencyKey: command.idempotencyKey,
@@ -282,6 +288,9 @@ export class ExternalCommandService {
               snapshot,
             });
         if (!result.replayed) {
+          if (command.runtimeEnv && Object.keys(command.runtimeEnv).length > 0) {
+            setRunRuntimeEnv(result.response.runId, command.runtimeEnv);
+          }
           this.startRun(result.response.runId, {
             tenantId: access.caller.tenantId,
             userId: result.executionUserId,

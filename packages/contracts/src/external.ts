@@ -5,6 +5,97 @@ const optionalId = z.string().trim().min(1).max(256).optional();
 const idempotencyKey = z.string().trim().min(1).max(256);
 const artifactId = z.string().trim().regex(/^ar_[0-9A-Za-z]+$/);
 export const MAX_EXTERNAL_ARTIFACTS_PER_INPUT = 20;
+export const EXTERNAL_RUNTIME_ENV_MAX_KEYS = 32;
+export const EXTERNAL_RUNTIME_ENV_MAX_VALUE_LENGTH = 8192;
+export const EXTERNAL_RUNTIME_ENV_KEY_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+
+const RESERVED_EXTERNAL_RUNTIME_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'PWD',
+  'OLDPWD',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'TERM',
+  'LANG',
+  'LC_ALL',
+  'WORKLOAD_TOKEN',
+  'DATABASE_URL',
+  'DATASOURCE_ID',
+  'DATASOURCE_PROFILE',
+  'PIP_INDEX_URL',
+  'UV_DEFAULT_INDEX',
+  'NPM_CONFIG_REGISTRY',
+  'PNPM_CONFIG_REGISTRY',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'ALL_PROXY',
+  'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'PYTHONPATH',
+  'PYTHONSTARTUP',
+  'BASH_ENV',
+  'ENV',
+  'IFS',
+]);
+
+const RESERVED_EXTERNAL_RUNTIME_ENV_PREFIXES = ['RUNFORGE_', 'LD_', 'DYLD_', 'LC_'];
+
+export function isReservedExternalRuntimeEnvKey(key: string): boolean {
+  const upper = key.toUpperCase();
+  if (RESERVED_EXTERNAL_RUNTIME_ENV_KEYS.has(upper)) return true;
+  return RESERVED_EXTERNAL_RUNTIME_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
+export const externalRuntimeEnvSchema = z.record(z.string(), z.string())
+  .superRefine((env, ctx) => {
+    const entries = Object.entries(env);
+    if (entries.length > EXTERNAL_RUNTIME_ENV_MAX_KEYS) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `runtimeEnv 最多包含 ${EXTERNAL_RUNTIME_ENV_MAX_KEYS} 个环境变量`,
+      });
+    }
+    for (const [key, value] of entries) {
+      if (!EXTERNAL_RUNTIME_ENV_KEY_PATTERN.test(key)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: `runtimeEnv 变量名无效：${key}（需匹配 ^[A-Z][A-Z0-9_]{0,63}$）`,
+        });
+        continue;
+      }
+      if (isReservedExternalRuntimeEnvKey(key)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: `runtimeEnv 不能覆盖系统保留环境变量：${key}`,
+        });
+      }
+      if (value.length > EXTERNAL_RUNTIME_ENV_MAX_VALUE_LENGTH) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: `runtimeEnv 变量值过长：${key}（上限 ${EXTERNAL_RUNTIME_ENV_MAX_VALUE_LENGTH} 字符）`,
+        });
+      }
+      if (value.includes('\0')) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: `runtimeEnv 变量值不能包含 NUL 字符：${key}`,
+        });
+      }
+    }
+  });
+
 const artifactIds = z.array(artifactId)
   .max(MAX_EXTERNAL_ARTIFACTS_PER_INPUT)
   .refine((ids) => new Set(ids).size === ids.length, 'artifactIds 不能重复')
@@ -23,6 +114,7 @@ const runInputFields = {
   input: z.string().trim().min(1),
   modelRef: z.string().trim().min(1).optional(),
   trustedPrompt: z.string().trim().min(1).optional(),
+  runtimeEnv: externalRuntimeEnvSchema.optional(),
   toolLoading: z.object({
     mode: z.literal('on_demand'),
     initialTools: z.array(z.string().trim().min(1)).max(100)

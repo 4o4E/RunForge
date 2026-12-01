@@ -38,6 +38,18 @@ external 空间 SHALL 从本租户 active 用户中选择执行用户；thread �
 - **WHEN** 调用方使用已吊销或过期 Token 请求外部操作
 - **THEN** 系统拒绝该请求，不从请求体接受替代租户、空间或执行用户
 
+### Requirement: 外部调用按 run 注入运行环境变量
+
+外部协议 `run.create` 与新建 run 的 `run.append` SHALL 支持可选 `runtimeEnv`，按 run 暂存于当前进程内存并仅注入主 Agent 的 Shell 进程环境，不落库、不写入提示词或空间配置快照、不透传给 subagent，并在 run 终态或取消时清理。系统 SHALL 校验变量名格式、禁止覆盖系统保留变量、拒绝 `next_step` 修改 `runtimeEnv`，并在 Shell 输出层对敏感变量值执行脱敏。
+
+#### Scenario: 外部调用方注入短期工作凭证
+- **WHEN** 外部调用方在 `run.create` 中通过 `runtimeEnv` 传入工作凭证环境变量
+- **THEN** 主 Agent 的 Shell 进程读取到对应变量，模型上下文与子代理均不暴露明文值，run 结束后内存记录被清理
+
+#### Scenario: 尝试覆盖系统保留变量或通过 next_step 修改
+- **WHEN** 调用方在 `runtimeEnv` 中传入 `WORKLOAD_TOKEN`、`RUNFORGE_*` 等系统保留变量，或在 `delivery=next_step` 中附带 `runtimeEnv`
+- **THEN** 系统明确拒绝该请求
+
 ### Requirement: 外部共享对话的内容与管理权限
 
 external 对话在 Web 中 SHALL 保持消息、文件和执行只读；租户 owner/admin SHALL 可以置顶、重命名、归档、恢复和永久删除，普通可见成员不具备这些管理权限。

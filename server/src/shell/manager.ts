@@ -13,12 +13,20 @@ import { buildShellSpawnSpec } from '../tools/sandbox.js';
 import { shellBus } from './bus.js';
 import { redactShellOutput } from './redact.js';
 import { deletionGate } from '../deletion/gate.js';
+import { sensitiveRuntimeEnvValues } from '../external/runtimeEnv.js';
 
 const DEFAULT_WAIT_MS = 60_000;
-const DEFAULT_SOFT_TIMEOUT_MS = 10 * 60_000;
-const DEFAULT_HARD_TIMEOUT_MS = 30 * 60_000;
+export const DEFAULT_SOFT_TIMEOUT_MS = 60_000;
+export const DEFAULT_HARD_TIMEOUT_MS = 120_000;
+export const MAX_SHELL_TIMEOUT_MS = 60 * 60_000;
+const MAX_AUTO_SOFT_TIMEOUT_MS = 10 * 60_000;
 const KILL_GRACE_MS = 5_000;
 const LOG_TAIL_LIMIT = 120;
+
+export function clampShellTimeoutMs(value: number | null | undefined, fallback: number): number {
+  if (value == null || !Number.isFinite(value) || value <= 0) return fallback;
+  return Math.min(MAX_SHELL_TIMEOUT_MS, Math.max(1, Math.floor(value)));
+}
 
 export interface ShellPollResult {
   session?: ShellSessionRow;
@@ -56,6 +64,7 @@ interface ActiveCommand {
   step: number;
   startedAt: number;
   outputBytes: number;
+  redactSecrets: string[];
   cleanupPaths: string[];
   softTimer?: NodeJS.Timeout;
   hardTimer?: NodeJS.Timeout;
@@ -379,8 +388,11 @@ export class ShellManager {
       const running = recent.find((cmd) => cmd.status === 'queued' || cmd.status === 'running');
       if (running) throw new Error(`shell session 正在执行命令 ${running.id}，请先 poll 或 kill；需要并发时请打开新的 session。`);
 
-      const softTimeoutMs = input.softTimeoutMs ?? DEFAULT_SOFT_TIMEOUT_MS;
-      const hardTimeoutMs = input.hardTimeoutMs ?? DEFAULT_HARD_TIMEOUT_MS;
+      const hardTimeoutMs = clampShellTimeoutMs(input.hardTimeoutMs, DEFAULT_HARD_TIMEOUT_MS);
+      const autoSoftTimeoutMs = Math.max(1, Math.min(Math.floor(hardTimeoutMs / 2), MAX_AUTO_SOFT_TIMEOUT_MS));
+      const softTimeoutMs = input.softTimeoutMs != null
+        ? Math.min(clampShellTimeoutMs(input.softTimeoutMs, DEFAULT_SOFT_TIMEOUT_MS), hardTimeoutMs)
+        : autoSoftTimeoutMs;
       const cwd = resolve(input.cwd || session.cwd || session.workspace_root);
       if (!isWithin(session.workspace_root, cwd)) throw new Error(`cwd 超出 workspace：${cwd}`);
       if (session.cwd !== cwd) await store.updateShellSession(input.scope, session.id, { cwd });
@@ -457,16 +469,17 @@ export class ShellManager {
         }),
       }
       : await raceWithTimeout(active.done, input.waitTimeoutMs ?? DEFAULT_WAIT_MS);
+    const redactSecrets = sensitiveRuntimeEnvValues(input.env);
     if (waitResult.type === 'timeout') {
       const logs = await store.getShellCommandLogs(input.scope, command.id, 0, 50);
       return {
         command: await store.getShellCommand(input.scope, command.id) ?? command,
         timedOutWaiting: true,
-        tail: redactShellOutput(tailText(logs)),
+        tail: redactShellOutput(tailText(logs), redactSecrets),
       };
     }
     const logs = await store.getShellCommandLogTail(input.scope, command.id);
-    return { command: waitResult.value, timedOutWaiting: false, tail: redactShellOutput(tailText(logs, 4000)) };
+    return { command: waitResult.value, timedOutWaiting: false, tail: redactShellOutput(tailText(logs, 4000), redactSecrets) };
   }
 
   async poll(scope: Scope, id: string, sinceSeq = 0): Promise<ShellPollResult> {
@@ -675,6 +688,7 @@ export class ShellManager {
       step: input.context.step ?? 0,
       startedAt: Date.now(),
       outputBytes: 0,
+      redactSecrets: sensitiveRuntimeEnvValues(input.env),
       cleanupPaths: spec.cleanupPaths ?? [],
       writeChain: Promise.resolve(),
     };
@@ -746,7 +760,7 @@ export class ShellManager {
   }
 
   private async recordOutput(active: ActiveCommand, stream: ShellLogStream, raw: Buffer | string): Promise<void> {
-    const text = redactShellOutput(String(raw)).replace(/\u0000/g, '');
+    const text = redactShellOutput(String(raw), active.redactSecrets).replace(/\u0000/g, '');
     if (!text) return;
     active.outputBytes += Buffer.byteLength(text);
     const log = await store.appendShellCommandLog(active.scope, active.commandId, stream, text);
@@ -816,11 +830,14 @@ export class ShellManager {
 
     const rowBefore = await store.getShellCommand(active.scope, active.commandId);
     const finalStatus = rowBefore?.attention === 'hard_timeout' ? 'timed_out' : active.killRequested ? 'killed' : status;
+    const timeoutError = finalStatus === 'timed_out'
+      ? `命令已超过硬超时（${Math.max(1, Math.round((rowBefore?.hard_timeout_ms ?? DEFAULT_HARD_TIMEOUT_MS) / 1000))} 秒）并被终止；如确为合法长耗时任务，请显式传入更大的 timeout_ms 或 hard_timeout_ms。`
+      : null;
     await store.updateShellCommand(active.scope, active.commandId, {
       status: finalStatus,
       exit_code: code,
       signal,
-      error: error ?? null,
+      error: error ?? timeoutError,
       ended_at: nowIso(),
     });
     const finalCwd = await readCapturedCwd(active.workspaceRoot, active.cwdFile);

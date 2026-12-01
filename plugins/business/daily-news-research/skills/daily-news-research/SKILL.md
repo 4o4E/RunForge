@@ -7,7 +7,7 @@ description: 消费调用方新闻批次或冻结的小时候选，核验原文�
 
 ## 脚本调用
 
-`news_history_api_base`已包含`/api/agent/v1/news`，直接作为`NEKO_NEWS_API_BASE`，不再追加路径。`news_history_work_token`作为`NEKO_NEWS_WORK_TOKEN`，只传入脚本进程环境，不输出或写入文件。准备不含凭证的请求JSON文件，然后执行：
+调用方已在当前 run 的 shell 进程环境自动注入 `NEKO_NEWS_API_BASE`（已包含 `/api/agent/v1/news`）和 `NEKO_NEWS_WORK_TOKEN`，不要打印、写入文件或扫描磁盘寻找凭证。准备不含凭证的请求JSON文件，然后直接执行：
 
 ```text
 node <本Skill目录>/scripts/news-history.mjs check check.json
@@ -20,7 +20,7 @@ node <本Skill目录>/scripts/news-history.mjs details details.json
 ## triage：批量研究与分流
 
 1. 读取调用方提供的`candidates`与时间窗口；调用方已完成采集，不重复抓取RSS，不独立扩充新事件。没有候选时输出契约要求的空结果。
-2. 调用方通过可信提示提供`news_history_api_base`与`news_history_work_token`。使用本Skill的`scripts/news-history.mjs`批量查询候选历史，不将Bot全量历史载入上下文；缺少凭证或查询失败时立即终止，不把失败视作未发送。每个check批次最多50条，超过时分批；每条查询的`id`在本批唯一。候选有`eventKey`时只检索该事件，同时提供`updateKey`时只检索该事实，不合并其他URL或关键词结果；缺少`eventKey`时用实际来源URL及能辨识事件的关键词查询，多个关键词必须全部命中。URL或关键词命中只是相关线索，不代表同一事件或相同事实。
+2. 调用方已在当前 run 的 shell 环境中自动注入历史查询凭证。使用本Skill的`scripts/news-history.mjs`批量查询候选历史，不将Bot全量历史载入上下文；缺少凭证或查询失败时立即终止，不把失败视作未发送。每个check批次最多50条，超过时分批；每条查询的`id`在本批唯一。候选有`eventKey`时只检索该事件，同时提供`updateKey`时只检索该事实，不合并其他URL或关键词结果；缺少`eventKey`时用实际来源URL及能辨识事件的关键词查询，多个关键词必须全部命中。URL或关键词命中只是相关线索，不代表同一事件或相同事实。
 3. 阅读批量结果中的分页信息，遇到`hasMore`必须使用下一`offset`继续查询，直到该查询无更多结果；保留每页结果与`total`，不丢弃或假设截断部分为空。每条查询可用`limit`控制单页条数，下一页增加该查询的`offset`。`exact_fact`表示同一事件、同一事实；`same_event`表示同一事件但不证明事实相同；`source_url`表示来源链接命中；`related`表示关键词相关。只有需要判断是否有事实增量或区分歧义匹配时，才按需调用`details`读取对应事实正文，最多每批20条；不能把链接命中当作相同事实。只输出本批精简匹配，不打印或载入全量历史。
 4. 按`groupId`分别核对投递状态，不能把一个群的发送状态套用到其他群。`SENT`是已发送；`PENDING`与`SENDING`不是发送成功；`UNKNOWN`表示结果未知，不能据此重发；`NOT_SENT`表示该群没有已确认发送。缺少匹配记录只表示没有检索到对应历史，不能证明语义上没有重复。历史检查仅供判断，不是最终发送资格；发送前Bot仍会再次检查。
 5. 按同一事件归并报道；复用历史中的事件及事实标识。先判断已取得资料是否足够：输入已经包含原文、实际日期和出处时复用这些证据，不为形式逐条重复打开链接。输入只有摘要、原文不完整，或存在重要事实缺口或冲突时，读取对应原文；需要搜索核验时激活依赖`business:web-research/web-research`及其Exa MCP，只补充本批事件证据。来源URL必须来自实际输入或本次工具返回，不能把未访问成功的网页说成已经核验。正文只写资料能确认的事实，不用常识补充未披露的功能、地区、价格或时间。

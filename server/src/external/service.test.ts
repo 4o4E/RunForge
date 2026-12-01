@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import type { ExternalArtifactSummary, ExternalNextStepReceipt, ExternalRunReceipt } from '@runforge/contracts';
 import type { SpaceWithVisibilityRow } from '../store/types.js';
 import { ExternalCommandService } from './service.js';
+import { clearRunRuntimeEnv, getRunRuntimeEnv } from './runtimeEnv.js';
 import { ExternalApiError, type ExternalCallerAccess, type ExternalRepository } from './types.js';
 import { FileExternalArtifactStorage } from './artifactStorage.js';
 import { ExternalArtifactMaterializer } from './artifactMaterializer.js';
@@ -398,4 +399,97 @@ test('external command: UUID Token 无效时不会进入命令处理', async () 
     (error: unknown) => error instanceof ExternalApiError && error.status === 401,
   );
   assert.equal(authenticated, false);
+});
+
+test('external command: runtimeEnv 校验变量名与系统保留键，按 run 暂存内存且不进入快照', async () => {
+  assert.equal(externalCommandSchema.safeParse({
+    operation: 'run.create',
+    idempotencyKey: 'env-bad-key',
+    title: 'env',
+    input: 'hello',
+    runtimeEnv: { lowercase_key: '1' },
+  }).success, false);
+  assert.equal(externalCommandSchema.safeParse({
+    operation: 'run.create',
+    idempotencyKey: 'env-reserved-workload',
+    title: 'env',
+    input: 'hello',
+    runtimeEnv: { WORKLOAD_TOKEN: 'hijack' },
+  }).success, false);
+  assert.equal(externalCommandSchema.safeParse({
+    operation: 'run.create',
+    idempotencyKey: 'env-reserved-prefix',
+    title: 'env',
+    input: 'hello',
+    runtimeEnv: { RUNFORGE_STEP_ID: 'hijack' },
+  }).success, false);
+  assert.equal(externalCommandSchema.safeParse({
+    operation: 'run.create',
+    idempotencyKey: 'env-nul',
+    title: 'env',
+    input: 'hello',
+    runtimeEnv: { BOT_WORK_TOKEN: 'abc\0def' },
+  }).success, false);
+
+  let seenEnvAtStart: Readonly<Record<string, string>> | undefined;
+  const service = new ExternalCommandService(
+    fakeRepository({
+      createRun: async (_access, input) => {
+        assert.equal(JSON.stringify(input.snapshot).includes('secret-bot-token'), false);
+        return {
+          response: { operation: 'run.create', threadId: 'th_env1', runId: 'ru_env1', status: 'pending' },
+          replayed: false,
+          executionUserId: 'us_execution',
+        };
+      },
+      cancelRun: async (_access, input) => ({
+        response: { operation: 'run.cancel', threadId: 'th_env1', runId: input.runId, status: 'canceled' },
+        replayed: false,
+        executionUserId: 'us_execution',
+      }),
+    }),
+    (runId) => {
+      seenEnvAtStart = getRunRuntimeEnv(runId);
+    },
+    async () => {},
+    { resolveForRun: async () => structuredClone(resolvedConfig) },
+  );
+
+  try {
+    await service.execute(uuidToken, {
+      operation: 'run.create',
+      idempotencyKey: 'env-create-1',
+      title: 'env run',
+      input: 'hello',
+      runtimeEnv: {
+        BOT_API_BASE: 'http://bot.ubuntu.lan:18080/api/agent/v1',
+        BOT_WORK_TOKEN: 'secret-bot-token',
+      },
+    });
+    assert.deepEqual(seenEnvAtStart, {
+      BOT_API_BASE: 'http://bot.ubuntu.lan:18080/api/agent/v1',
+      BOT_WORK_TOKEN: 'secret-bot-token',
+    });
+
+    await assert.rejects(
+      service.execute(uuidToken, {
+        operation: 'run.append',
+        idempotencyKey: 'env-next-step',
+        threadId: 'th_env1',
+        delivery: 'next_step',
+        input: '追加',
+        runtimeEnv: { BOT_WORK_TOKEN: 'cannot-override' },
+      }),
+      (error: unknown) => error instanceof ExternalApiError && error.code === 'RUNTIME_ENV_IMMUTABLE',
+    );
+
+    await service.execute(uuidToken, {
+      operation: 'run.cancel',
+      idempotencyKey: 'env-cancel-1',
+      runId: 'ru_env1',
+    });
+    assert.equal(getRunRuntimeEnv('ru_env1'), undefined);
+  } finally {
+    clearRunRuntimeEnv('ru_env1');
+  }
 });

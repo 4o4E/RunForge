@@ -22,6 +22,7 @@ import { BusinessPluginRuntimeService } from '../businessPlugins/runtime.js';
 import { createBusinessPluginSelection } from '../businessPlugins/cordis.js';
 import { createSpaceRuntimeLock } from '../plugins/lock.js';
 import { abortRunExecution, notifyRunActivity, waitForRunActivity, waitForRunExecution } from './executionControl.js';
+import { getRunRuntimeEnv, setRunRuntimeEnv } from '../external/runtimeEnv.js';
 
 const scope: Scope = { tenantId: 'default', userId: 'us_test' };
 
@@ -2478,4 +2479,105 @@ test('memory store: deleteThread removes dependent run data', async () => {
   assert.deepEqual(await store.listShellSessions(scope, thread.id), []);
   assert.deepEqual(await store.getShellCommand(scope, command.id), null);
   assert.deepEqual(await store.getShellCommandLogs(scope, command.id), []);
+});
+
+
+test('executeRun: external runtimeEnv 只注入主 agent shell，不进提示词、不传给 subagent 并在结束后回收', async () => {
+  const store = defaultStore;
+  const thread = await store.createThread(scope);
+  const run = await store.createRun(scope, thread.id, 'check runtime env');
+  const secretToken = 'bot_work_token_only_for_main_agent_12345';
+  setRunRuntimeEnv(run.id, {
+    BOT_API_BASE: 'http://bot.ubuntu.lan:18080/api/agent/v1',
+    BOT_WORK_TOKEN: secretToken,
+  });
+
+  let systemPrompt = '';
+  let mainShellOutput = '';
+  let subagentShellOutput = '';
+  let mainTurn = 0;
+  let subTurn = 0;
+
+  await executeRun(run.id, {
+    store,
+    provider: {
+      name: 'runtime-env-check',
+      async completeStream(messages) {
+        const joined = messages.map((message) => message.content ?? '').join('\n');
+        if (joined.includes('异步 writer subagent')) {
+          subTurn += 1;
+          if (subTurn === 1) {
+            return {
+              content: null,
+              toolCalls: [{
+                id: 'sub_shell',
+                name: 'shell',
+                arguments: JSON.stringify({
+                  command: 'printf "sub_has_token=%s sub_base=%s\\n" "${BOT_WORK_TOKEN:+yes}" "${BOT_API_BASE:-none}"',
+                }),
+              }],
+            };
+          }
+          subagentShellOutput = messages.filter((m) => m.role === 'tool').map((m) => m.content ?? '').join('\n');
+          return { content: subagentShellOutput, toolCalls: [] };
+        }
+
+        mainTurn += 1;
+        if (mainTurn === 1) {
+          systemPrompt = messages.find((m) => m.role === 'system')?.content ?? '';
+          return {
+            content: null,
+            toolCalls: [{
+              id: 'main_shell',
+              name: 'shell',
+              arguments: JSON.stringify({
+                command: 'printf "main_len=%s main_base=%s raw=%s\\n" "${#BOT_WORK_TOKEN}" "$BOT_API_BASE" "$BOT_WORK_TOKEN"',
+              }),
+            }],
+          };
+        }
+        if (mainTurn === 2) {
+          mainShellOutput = messages.filter((m) => m.role === 'tool').map((m) => m.content ?? '').join('\n');
+          return {
+            content: null,
+            toolCalls: [{
+              id: 'start_writer_sub',
+              name: 'subagent_run',
+              arguments: JSON.stringify({
+                runtimeProfileId: 'writer',
+                task: '检查环境变量',
+              }),
+            }],
+          };
+        }
+        if (mainTurn === 3) {
+          const subagentRunId = joined.match(/subagentRunId: (sr_[A-Za-z0-9]+)/)?.[1];
+          return {
+            content: null,
+            toolCalls: [{
+              id: 'poll_writer_sub',
+              name: 'subagent_poll',
+              arguments: JSON.stringify({ subagentRunId }),
+            }],
+          };
+        }
+        return { content: '检查完成', toolCalls: [] };
+      },
+    },
+    publish: () => {},
+    hardStepCap: 6,
+    generateThreadTitle: false,
+    traceWriter: null,
+    toolSettings: testToolSettings(),
+    workloadRuntimeEnv: async () => ({ env: { WORKLOAD_TOKEN: 'wlt_test_runtime_env' }, summary: '' }),
+  });
+
+  assert.match(systemPrompt, /BOT_API_BASE, BOT_WORK_TOKEN/);
+  assert.equal(systemPrompt.includes(secretToken), false);
+  assert.match(mainShellOutput, new RegExp(`main_len=${secretToken.length}`));
+  assert.match(mainShellOutput, /main_base=http:\/\/bot\.ubuntu\.lan:18080\/api\/agent\/v1/);
+  assert.match(mainShellOutput, /raw=\[redacted\]/);
+  assert.equal(mainShellOutput.includes(secretToken), false);
+  assert.match(subagentShellOutput, /sub_has_token= sub_base=none/);
+  assert.equal(getRunRuntimeEnv(run.id), undefined);
 });

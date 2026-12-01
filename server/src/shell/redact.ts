@@ -8,6 +8,17 @@ const SECRET_OUTPUT_REPLACEMENTS: Array<[RegExp, string]> = [
 ];
 
 /** shell 输出统一脱敏，写入日志和返回 LLM 前都走这里。 */
-export function redactShellOutput(output: string): string {
-  return SECRET_OUTPUT_REPLACEMENTS.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), output);
+export function redactShellOutput(output: string, extraSecrets?: readonly string[]): string {
+  let redacted = SECRET_OUTPUT_REPLACEMENTS.reduce(
+    (text, [pattern, replacement]) => text.replace(pattern, replacement),
+    output,
+  );
+  if (extraSecrets?.length) {
+    const sorted = [...new Set(extraSecrets.filter((value) => value.length > 0))]
+      .sort((left, right) => right.length - left.length);
+    for (const secret of sorted) {
+      if (redacted.includes(secret)) redacted = redacted.split(secret).join('[redacted]');
+    }
+  }
+  return redacted;
 }

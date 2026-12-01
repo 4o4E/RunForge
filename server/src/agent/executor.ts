@@ -47,6 +47,7 @@ import { usesShellSessionIsolation, type RuntimeCapabilityName } from '@runforge
 import { withSpan } from '../telemetry.js';
 import type { AskUserAnswer, AskUserMode, AskUserOption, AskUserSpec, StreamStage, StreamStats } from './types.js';
 import { shellManager } from '../shell/manager.js';
+import { clearRunRuntimeEnv, getRunRuntimeEnv } from '../external/runtimeEnv.js';
 import { requiresDatabaseAccess } from '../tools/databaseAccessGuard.js';
 import type { SubagentRunRow } from '../store/types.js';
 import { scheduleThreadTitleGeneration } from './threadTitle.js';
@@ -647,6 +648,7 @@ export async function executeRun(runId: string, overrides: Partial<ExecutorDeps>
   try {
     await executeRunControlled(runId, overrides, registration.signal, registration.bindThread);
   } finally {
+    clearRunRuntimeEnv(runId);
     if (overrides.store === undefined) runBus.clear(runId);
     registration.finish();
   }
@@ -1022,16 +1024,29 @@ async function executeRunControlled(
       ? new Set(spaceConfig.capabilities.tools.filter((tool) => spaceConfig!.mode !== 'external' || tool !== ASK_USER_TOOL_NAME))
       : null;
     const capabilitySnapshot = await loadRuntimeCapabilitiesSnapshot(store, scope, runId);
-    const toolEnv: Record<string, string> = {};
-    toolEnv.RUNFORGE_WORKLOAD_SDK = await materializeWorkloadSdk(toolSettings.workspaceRoot, spaceRoot);
+    const baseToolEnv: Record<string, string> = {};
+    baseToolEnv.RUNFORGE_WORKLOAD_SDK = await materializeWorkloadSdk(toolSettings.workspaceRoot, spaceRoot);
     const workloadRuntimeEnvProvider = deps.workloadRuntimeEnv ?? (deps.store === defaultStore ? createDefaultWorkloadRuntimeEnv : null);
     let workloadRuntimeSummary = '';
     if (workloadRuntimeEnvProvider) {
       const runtime = await workloadRuntimeEnvProvider(scope, runId, capabilitySnapshot.allowedCapabilities);
-      Object.assign(toolEnv, runtime.env);
+      Object.assign(baseToolEnv, runtime.env);
       runWorkloadToken = runtime.env.WORKLOAD_TOKEN ?? null;
       if (!runWorkloadToken) throw new Error('统一运行资源环境没有返回 WORKLOAD_TOKEN');
       workloadRuntimeSummary = runtime.summary;
+    }
+    // 外部调用方按 run 注入的环境变量只提供给主 agent，且优先级低于系统保留环境，不透传给 subagent。
+    const externalRuntimeEnv = getRunRuntimeEnv(runId);
+    const externalRuntimeEnvKeys = externalRuntimeEnv ? Object.keys(externalRuntimeEnv).sort() : [];
+    const toolEnv: Record<string, string> = {
+      ...(externalRuntimeEnv ?? {}),
+      ...baseToolEnv,
+    };
+    if (externalRuntimeEnvKeys.length) {
+      const callerEnvLine = `- 调用方运行环境变量（已自动注入主 agent 的 shell，勿打印或写入文件）：${externalRuntimeEnvKeys.join(', ')}`;
+      workloadRuntimeSummary = workloadRuntimeSummary
+        ? `${workloadRuntimeSummary}\n${callerEnvLine}`
+        : `当前 run 运行环境:\n${callerEnvLine}`;
     }
     const skillIndex = [
       ...await loadSkillIndex(toolSettings.workspaceRoot, undefined, spaceRoot),
@@ -1212,6 +1227,10 @@ async function executeRunControlled(
 
     const envForStep = (stepId: string): Record<string, string> => ({
       ...toolEnv,
+      RUNFORGE_STEP_ID: stepId,
+    });
+    const subagentEnvForStep = (stepId: string): Record<string, string> => ({
+      ...baseToolEnv,
       RUNFORGE_STEP_ID: stepId,
     });
 
@@ -1395,7 +1414,7 @@ async function executeRunControlled(
                 const resultText = await runTool(call.name, parsedArgs.args, {
                   scope,
                   settings: toolSettings,
-                  env: envForStep(stepId),
+                  env: subagentEnvForStep(stepId),
                   pluginExecutables: runtimeResources.businessPluginHandle?.executables,
                   pluginRoots: runtimeResources.businessPluginHandle?.pluginRoots,
                   managedReadRoots,

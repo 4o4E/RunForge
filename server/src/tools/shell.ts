@@ -1,6 +1,13 @@
 import { getToolSettings, shellEnvironment, shellPathForSettings } from '../settings.js';
-import { formatCommandResult, shellManager, ShellWaitInterruptedError } from '../shell/manager.js';
+import {
+  clampShellTimeoutMs,
+  DEFAULT_HARD_TIMEOUT_MS,
+  formatCommandResult,
+  shellManager,
+  ShellWaitInterruptedError,
+} from '../shell/manager.js';
 import { redactShellOutput } from '../shell/redact.js';
+import { sensitiveRuntimeEnvValues } from '../external/runtimeEnv.js';
 import { runShellCommand } from './sandbox.js';
 import type { Tool } from './types.js';
 import { requiresDatabaseAccess, usesDatabaseAccessHelper, usesDatabaseCli } from './databaseAccessGuard.js';
@@ -19,13 +26,18 @@ export const shellTool: Tool = {
         type: 'string',
         description: '要执行的命令。需要持久保留的文件请使用工作区路径。',
       },
-      timeout_ms: { type: 'number', description: '命令超时基准，默认 60000 毫秒。托管命令软超时不少于 10 分钟、硬超时不少于 30 分钟，始终等待真实终态。' },
+      timeout_ms: {
+        type: 'number',
+        description: '命令硬超时（毫秒），默认 120000（120 秒），上限 3600000（60 分钟）。超限时终止命令并返回末尾输出；合法长耗时任务请显式传入更大的 timeout_ms。',
+      },
     },
     required: ['command'],
   },
   async run(args, ctx) {
     const command = String(args.command ?? '');
-    const timeout = Number(args.timeout_ms ?? 60000);
+    const rawTimeout = args.timeout_ms == null || args.timeout_ms === '' ? null : Number(args.timeout_ms);
+    const timeout = clampShellTimeoutMs(rawTimeout, DEFAULT_HARD_TIMEOUT_MS);
+    const redactSecrets = sensitiveRuntimeEnvValues(ctx?.env);
     if (!ctx?.scope) throw new Error('shell 需要当前身份 scope，上下文缺失。');
     const settings = ctx?.settings ?? (await getToolSettings(ctx.scope));
     if (requiresDatabaseAccess(command) && !ctx?.env?.WORKLOAD_TOKEN) {
@@ -52,8 +64,8 @@ export const shellTool: Tool = {
           waitMode: 'foreground',
           waitForTerminal: true,
           abortSignal: ctx.abortSignal,
-          softTimeoutMs: Math.max(timeout, 10 * 60_000),
-          hardTimeoutMs: Math.max(timeout * 3, 30 * 60_000),
+          softTimeoutMs: null,
+          hardTimeoutMs: timeout,
           env: ctx.env,
           pluginExecutables: ctx.pluginExecutables,
           pluginRoots: ctx.pluginRoots,
@@ -75,12 +87,12 @@ export const shellTool: Tool = {
         userFiles: ctx?.userFiles,
       });
       const output = [stdout, stderr && `[stderr]\n${stderr}`].filter(Boolean).join('\n').trim();
-      return output ? redactShellOutput(output) : '（无输出）';
+      return output ? redactShellOutput(output, redactSecrets) : '（无输出）';
     } catch (err) {
       ctx?.abortSignal?.throwIfAborted();
       if (err instanceof ShellWaitInterruptedError) throw err;
       const e = err as { stdout?: string; stderr?: string; message?: string };
-      return redactShellOutput(`命令执行失败：${e.message}\n${e.stdout ?? ''}\n${e.stderr ?? ''}`.trim());
+      return redactShellOutput(`命令执行失败：${e.message}\n${e.stdout ?? ''}\n${e.stderr ?? ''}`.trim(), redactSecrets);
     }
   },
 };
