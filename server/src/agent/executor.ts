@@ -16,7 +16,6 @@ import {
   activateSkillItem,
   loadSkillIndex,
   renderSkillCatalog,
-  renderSkillSystemRules,
   selectSkill,
 } from '../skills/registry.js';
 import type { SkillIndexItem, SkillActivation } from '../skills/registry.js';
@@ -91,7 +90,7 @@ import { isExecutionShuttingDown, notifyRunActivity, registerRunExecution, retai
 import { runTraceWriter, type RunTraceWriter } from '../observability/runTrace.js';
 
 const ASK_USER_TOOL_NAME = 'ask_user';
-const DATABASE_ACCESS_SKILL_NAME = 'database-access';
+const DATABASE_ACCESS_SKILL_ID = 'builtin:database-access';
 const SUBAGENT_RUN_TOOL_NAME = 'subagent_run';
 const SUBAGENT_POLL_TOOL_NAME = 'subagent_poll';
 const SUBAGENT_LIST_TOOL_NAME = 'subagent_list';
@@ -443,6 +442,9 @@ async function loadRuntimeCapabilitiesSnapshot(store: Store, scope: Scope, runId
   return snapshot;
 }
 
+// 显式选择上线前已接纳的 run 保留当时的三个内置项，不跟随未来新增的目录。
+const legacyBuiltinSkills = ['builtin:chart-selection', 'builtin:data-analysis', 'builtin:database-access'];
+
 function runSpaceConfigSnapshot(value: unknown): RunSpaceConfigSnapshot | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const raw = value as Omit<Partial<RunSpaceConfigSnapshot>, 'schemaVersion'> & {
@@ -464,6 +466,8 @@ function runSpaceConfigSnapshot(value: unknown): RunSpaceConfigSnapshot | null {
     || !raw.capabilities
     || !Array.isArray(raw.capabilities.tools)
     || !Array.isArray(raw.capabilities.mcpServers)
+    || (raw.capabilities.builtinSkills !== undefined && (!Array.isArray(raw.capabilities.builtinSkills)
+      || raw.capabilities.builtinSkills.some((id) => typeof id !== 'string')))
     || (raw.capabilities.businessPlugins !== undefined && !Array.isArray(raw.capabilities.businessPlugins))
     || !Array.isArray(raw.capabilities.runtime)
     || !raw.external
@@ -496,6 +500,7 @@ function runSpaceConfigSnapshot(value: unknown): RunSpaceConfigSnapshot | null {
       : defaultPromptTemplate(raw.mode, typeof raw.systemPrompt === 'string' ? raw.systemPrompt : ''),
     capabilities: {
       ...raw.capabilities,
+      builtinSkills: raw.capabilities.builtinSkills ?? legacyBuiltinSkills,
       // 兼容业务插件协议接入前已经接纳、但尚未执行完的 run。
       businessPlugins: raw.capabilities.businessPlugins ?? [],
     },
@@ -552,10 +557,11 @@ async function createDefaultWorkloadRuntimeEnv(scope: Scope, runId: string, allo
   const visible = [
     'WORKLOAD_TOKEN=已注入',
     `RUNFORGE_RUNTIME_API_BASE=${env.RUNFORGE_RUNTIME_API_BASE}`,
-    env.DATASOURCE_ID ? `DATASOURCE_ID=${env.DATASOURCE_ID}` : 'DATASOURCE_ID=未自动选择',
-    `DATASOURCE_PROFILE=${env.DATASOURCE_PROFILE}`,
-    `allowedDatasourceIds=${allowedDatasourceIds.length ? allowedDatasourceIds.join(',') : '无'}`,
-    `allowedCapabilities=${allowedCapabilities.length ? allowedCapabilities.join(',') : '无'}`,
+    ...(datasourceAllowed ? [
+      env.DATASOURCE_ID ? `DATASOURCE_ID=${env.DATASOURCE_ID}` : 'DATASOURCE_ID=未自动选择',
+      `DATASOURCE_PROFILE=${env.DATASOURCE_PROFILE}`,
+      `allowedDatasourceIds=${allowedDatasourceIds.join(',') || '无'}`,
+    ] : []),
   ];
 
   return {
@@ -563,8 +569,6 @@ async function createDefaultWorkloadRuntimeEnv(scope: Scope, runId: string, allo
     summary: [
       '统一运行资源环境（run 级）:',
       ...visible.map((item) => `- ${item}`),
-      '- WORKLOAD_TOKEN 只是换取本次 run 短期凭证和内部能力代理配置的令牌，不是数据库密码或上游 API key。',
-      '- 涉及数据库 CLI 时必须使用 database-access helper 换取本 run 的短期凭证；不要复用旧 run 的数据库用户名、密码、DATABASE_URL 或宿主默认账号。',
     ].join('\n'),
   };
 }
@@ -1049,7 +1053,7 @@ async function executeRunControlled(
         : `当前 run 运行环境:\n${callerEnvLine}`;
     }
     const skillIndex = [
-      ...await loadSkillIndex(toolSettings.workspaceRoot, undefined, spaceRoot),
+      ...await loadSkillIndex(toolSettings.workspaceRoot, spaceConfig?.capabilities.builtinSkills ?? legacyBuiltinSkills, undefined, spaceRoot),
       ...(runtimeResources.businessPluginHandle?.skills ?? []),
     ].sort((a, b) => a.name.localeCompare(b.name) || a.source.localeCompare(b.source));
     const activateIndexedSkill = async (nameOrId: string): Promise<SkillActivation> => {
@@ -1118,27 +1122,22 @@ async function executeRunControlled(
       'sandbox.backend': toolSettings.sandboxBackend,
       'shell.hostPath': toolSettings.shellUseHostPath ? '是' : '否',
       'network.mode': toolSettings.network,
-      'skills.catalog': [renderSkillSystemRules(), renderSkillCatalog(skillIndex)].join('\n\n'),
+      'skills.catalog': renderSkillCatalog(skillIndex),
       'mcp.catalog': [renderMcpSystemRules(), renderMcpCatalog(mcpSettings)].join('\n\n'),
       'runtime.environment': workloadRuntimeSummary,
       'runtime.enabledCapabilities': runtimeCapabilityValues.enabledCapabilities,
       'runtime.capabilityDetails': runtimeCapabilityValues.capabilityDetails,
       'external.trustedPrompt': spaceConfig?.external.trustedPrompt ?? '',
     });
-    const onDemandToolPrompt = onDemandToolLoading
-      ? [
-          '按需工具加载：先判断当前资料和已提供工具是否足以完成任务；足够时直接给出完整答复。只有缺少明确能力时，才调用 tools_activate，并从下方目录请求所需工具。激活的工具从下一次模型请求开始提供。',
-          'tools_activate.names 只能填写下方目录中逐字匹配的工具名称。Skill 或调用方资料中的业务能力名、HTTP 接口名和 SDK 操作名不是 RunForge 工具，不得传入 tools_activate；应激活对应 Skill，再按其说明使用已有工具执行脚本或 SDK。',
-          '可按需加载的空间授权工具：',
-          ...allowedOnDemandToolNames.map((name) => {
-            const tool = getTool(name);
-            const description = tool?.description.split(/[。.!?]/, 1)[0]?.slice(0, 96) ?? '空间授权工具';
-            return `- ${name}: ${description}`;
-          }),
-        ].join('\n')
-      : '';
+    const remainingToolCatalog = (): string => {
+      if (!onDemandToolLoading) return '';
+      const entries = allowedOnDemandToolNames
+        .filter((name) => !onDemandToolLoading.initialTools.includes(name) && !activatedToolNames.has(name))
+        .map((name) => `- ${name}: ${getTool(name)?.description.split(/[。！？\n]/, 1)[0].slice(0, 96) ?? name}`);
+      return entries.length ? ['可按需加载的 RunForge 工具（业务 SDK 操作不是工具名）：', ...entries].join('\n') : '';
+    };
     // 图片读取属于统一执行约束，已有空间的自定义模板也必须使用多模态流程。
-    const prompt = [basePrompt, IMAGE_INPUT_PROMPT, onDemandToolPrompt, renderFileLinkRules(userFiles?.mountPath ?? null)].filter(Boolean).join('\n\n');
+    const prompt = [basePrompt, IMAGE_INPUT_PROMPT, spaceConfig?.mode !== 'external' && renderFileLinkRules(userFiles?.mountPath ?? null)].filter(Boolean).join('\n\n');
     const userMediaRefs = mediaRefsFromUserText(runtimeUserInput);
     const ctx = new ContextManager(prior, runtimeUserInput, renderGoal(goal), {
       appendUserInput: !hasPersistedMessages,
@@ -1146,7 +1145,11 @@ async function executeRunControlled(
       contextSettings: deps.contextSettings,
       userMediaRefs,
     });
-    ctx.setActiveSkillInstructions([...activeSkillActivations.values()].map((activation) => activation.systemMessage));
+    const refreshRunInstructions = () => ctx.setActiveSkillInstructions([
+      remainingToolCatalog(),
+      ...[...activeSkillActivations.values()].map((activation) => activation.systemMessage),
+    ].filter(Boolean));
+    refreshRunInstructions();
     currentCtx = ctx;
     if (!hasPersistedMessages) {
       // 新 run 或尚未写入任何消息的 pending run，必须先落用户输入。
@@ -1234,6 +1237,10 @@ async function executeRunControlled(
       RUNFORGE_STEP_ID: stepId,
     });
 
+    const databaseGuardMessage = skillIndex.some((skill) => skill.id === DATABASE_ACCESS_SKILL_ID)
+      && capabilitySnapshot.allowedCapabilities.includes(DATASOURCE_CREDENTIAL_CAPABILITY)
+      ? '数据库命令未执行：请先由主 Agent 激活 builtin:database-access。'
+      : '当前空间未提供数据库访问，未执行数据库命令。';
     const databaseToolEnvMessage = (): string => {
       if (!capabilitySnapshot.allowedCapabilities.includes(DATASOURCE_CREDENTIAL_CAPABILITY)) {
         return '当前空间没有授权 datasource.credentials，不能注入数据库短期凭证。';
@@ -1407,9 +1414,9 @@ async function executeRunControlled(
               if (
                 command
                 && requiresDatabaseAccess(command)
-                && !activeSkills.some((skill) => skill.name === DATABASE_ACCESS_SKILL_NAME)
+                && !activeSkills.some((skill) => skill.id === DATABASE_ACCESS_SKILL_ID)
               ) {
-                text = 'subagent 需要数据库访问时必须先由主 agent 激活 database-access skill；本次未执行数据库命令。';
+                text = databaseGuardMessage;
               } else {
                 const resultText = await runTool(call.name, parsedArgs.args, {
                   scope,
@@ -1652,7 +1659,7 @@ async function executeRunControlled(
 
       // 一次模型请求内的能力集合必须保持不变；本轮激活的 Skill/MCP 从下一次请求才生效。
       const requestMcpServerIds = new Set(activeMcp.keys());
-      const requestActiveSkillNames = new Set(activeSkills.map((skill) => skill.name));
+      const databaseSkillActive = activeSkills.some((skill) => skill.id === DATABASE_ACCESS_SKILL_ID);
       let requestAllowedToolNames = new Set<string>();
 
       // 实时发布流式增量；完整文本只在末尾落库，历史回放更紧凑。
@@ -1959,7 +1966,7 @@ async function executeRunControlled(
       const toolTraces: ToolTrace[] = [];
       const applySkillActivation = async (activation: SkillActivation): Promise<string> => {
         if (
-          activation.skill.name === DATABASE_ACCESS_SKILL_NAME
+          activation.skill.id === DATABASE_ACCESS_SKILL_ID
           && !capabilitySnapshot.allowedCapabilities.includes(DATASOURCE_CREDENTIAL_CAPABILITY)
         ) {
           return '当前空间没有授权 datasource.credentials，拒绝激活 database-access skill。';
@@ -1968,7 +1975,7 @@ async function executeRunControlled(
         if (!alreadyActive) {
           activeSkills.push(activation.skill);
           activeSkillActivations.set(activation.skill.id, activation);
-          ctx.setActiveSkillInstructions([...activeSkillActivations.values()].map((item) => item.systemMessage));
+          refreshRunInstructions();
           await persistRuntimeState();
           await emit(step.id, {
             type: 'skill_activated',
@@ -1982,7 +1989,7 @@ async function executeRunControlled(
           });
         }
         let runtimeEnvMessage = '';
-        if (activation.skill.name === DATABASE_ACCESS_SKILL_NAME) {
+        if (activation.skill.id === DATABASE_ACCESS_SKILL_ID) {
           runtimeEnvMessage = `\n\n${databaseToolEnvMessage()}`;
         }
         if (activation.skill.source === 'business' && toolEnv.WORKLOAD_TOKEN) {
@@ -2029,6 +2036,7 @@ async function executeRunControlled(
         const additions = decision.additions;
         if (additions.length) {
           for (const name of additions) activatedToolNames.add(name);
+          refreshRunInstructions();
           await persistRuntimeState();
         }
         return additions.length
@@ -2177,9 +2185,9 @@ async function executeRunControlled(
               if (
                 command
                 && requiresDatabaseAccess(command)
-                && !requestActiveSkillNames.has(DATABASE_ACCESS_SKILL_NAME)
+                && !databaseSkillActive
               ) {
-                const out = { text: '数据库命令未执行：请先调用 skill_activate，并传入 id/name "database-access" 激活操作规范。' };
+                const out = { text: databaseGuardMessage };
                 span.setAttribute('tool.result.length', out.text.length);
                 return out;
               }

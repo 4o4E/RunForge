@@ -45,6 +45,7 @@ const catalog: TenantSpaceCapabilityCatalog = {
     { ref: 'main:model-b', providerId: 'main', providerLabel: 'Main', protocol: 'openai-chat', model: 'model-b', label: 'Model B' },
   ],
   toolNames: ['file_read', 'file_write', 'ask_user'],
+  builtinSkills: ['builtin:chart-selection', 'builtin:database-access'],
   mcpServerIds: ['browser', 'docs'],
   mcpServers: [{ id: 'browser', label: 'Browser' }, { id: 'docs', label: 'Docs' }],
   businessPluginIds: ['crm'],
@@ -80,6 +81,9 @@ test('prompt template: 默认配置是单一模板，运行时替换占位符', 
   assert.match(defaults, /你是 RunForge/);
   assert.match(defaults, /{{user\.filesRoot}}/);
   assert.doesNotMatch(defaults, /agent_loop|tool_behavior|standard_process/);
+  assert.match(defaults, /Web 回复使用 Markdown/);
+  assert.doesNotMatch(defaults, /Mermaid|HTML artifact|临时数据库凭证/);
+  assert.doesNotMatch(defaultPromptTemplate('external'), /Web 回复使用 Markdown|Mermaid|HTML artifact/);
   const rendered = renderPromptTemplate('B {{workspace.root}}\n\nA', { 'workspace.root': '/workspace' });
   assert.equal(rendered, 'B /workspace\n\nA');
   assert.match(renderFileLinkRules('/u/us_example'), /\[个人资料\]\(\/u\/us_example\/notes\.md\)/);
@@ -114,8 +118,7 @@ test('prompt placeholders: 服务端返回完整目录并按空间能力生成�
   assert.equal(placeholders.get('workspace.root')?.token, '{{workspace.root}}');
   assert.equal(placeholders.get('workspace.root')?.runtime, true);
   assert.equal(placeholders.has('workflow.catalog'), false);
-  assert.match(placeholders.get('skills.catalog')?.content ?? '', /Available skills/);
-  assert.doesNotMatch(placeholders.get('skills.catalog')?.content ?? '', /当前工作区/);
+  assert.equal(placeholders.get('skills.catalog')?.content, '');
   assert.match(placeholders.get('mcp.catalog')?.content ?? '', /browser/);
   assert.equal(placeholders.get('runtime.enabledCapabilities')?.content, 'datasource.credentials, image');
   assert.match(placeholders.get('runtime.capabilityDetails')?.content ?? '', /Image/);
@@ -164,6 +167,7 @@ test('space config: 调试视图按当前配置列出工具 Schema、业务 Skil
       capabilities: {
         tools: ['file_read'],
         mcpServers: ['docs'],
+        builtinSkills: ['builtin:chart-selection'],
         businessPlugins: ['crm'],
         runtime: [],
       },
@@ -178,7 +182,7 @@ test('space config: 调试视图按当前配置列出工具 Schema、业务 Skil
       description: '查询客户资料。',
       content: '# Customer Query',
     });
-    assert.ok(view.skills.some((skill) => skill.id.startsWith('builtin:')));
+    assert.deepEqual(view.skills.filter((skill) => skill.id.startsWith('builtin:')).map((skill) => skill.id), ['builtin:chart-selection']);
     assert.deepEqual(view.mcpServers.map((server) => server.id), ['docs', 'business-crm-crm-records']);
 
     const promptConfig = await service.snapshotForCreate('tn_config', 'web', {
@@ -186,12 +190,15 @@ test('space config: 调试视图按当前配置列出工具 Schema、业务 Skil
         tools: ['file_read'],
         mcpServers: ['docs'],
         businessPlugins: ['crm'],
+        builtinSkills: ['builtin:chart-selection'],
         runtime: [],
       },
     });
     const promptView = await service.promptPlaceholders('tn_config', 'web', promptConfig);
     const promptValues = new Map(promptView.placeholders.map((item) => [item.key, item.content]));
     assert.match(promptValues.get('skills.catalog') ?? '', /business:crm\/customer-query/);
+    assert.match(promptValues.get('skills.catalog') ?? '', /builtin:chart-selection/);
+    assert.doesNotMatch(promptValues.get('skills.catalog') ?? '', /builtin:database-access/);
     assert.match(promptValues.get('mcp.catalog') ?? '', /business-crm-crm-records/);
   } finally {
     await rm(pluginRoot, { recursive: true, force: true });
@@ -215,6 +222,7 @@ test('space config: 创建时复制能力目录，未知字段和越权能力被
     tools: ['file_read', 'file_write', 'ask_user'],
     mcpServers: ['browser', 'docs'],
     businessPlugins: [],
+    builtinSkills: [],
     runtime: ['datasource.credentials', 'image'],
   });
   assert.deepEqual(
@@ -222,6 +230,8 @@ test('space config: 创建时复制能力目录，未知字段和越权能力被
     ['file_read', 'file_write'],
   );
   assert.throws(() => normalizeSpaceConfig({ unknown: true }), SpaceConfigError);
+  await assert.rejects(service.snapshotForCreate('tn_config', 'web', { capabilities: { builtinSkills: ['builtin:unknown'] } }), /builtin:unknown/);
+  await assert.rejects(service.snapshotForCreate('tn_config', 'web', { capabilities: { builtinSkills: ['builtin:database-access'], runtime: [] } }), /datasource.credentials/);
   await assert.rejects(
     service.snapshotForCreate('tn_config', 'web', { capabilities: { tools: ['shell'] } }),
     (error: unknown) => error instanceof SpaceConfigError && /shell/.test(error.message),
@@ -477,6 +487,7 @@ test('run admission: 固化配置副本，后续空间更新只影响新 run', a
   const updatedConfig = await configService().normalizeForSave(scope.tenantId, 'web', {
     systemPrompt: 'version two',
     model: { allowedModelRefs: ['main:model-b'] },
+    capabilities: { builtinSkills: ['builtin:chart-selection'] },
   });
   await store.updateSpace(scope.tenantId, space.id, { config: updatedConfig });
   await assert.rejects(
@@ -486,6 +497,8 @@ test('run admission: 固化配置副本，后续空间更新只影响新 run', a
   const second = await admission.createWebRun(scope, thread, { input: 'second' });
   assert.equal(second.model_ref, 'main:model-b');
   assert.equal(second.space_config_version, 2);
+  assert.deepEqual(second.space_config_snapshot?.capabilities, updatedConfig.capabilities);
+  assert.deepEqual(first.space_config_snapshot?.capabilities, config.capabilities);
   assert.match((second.space_config_snapshot as unknown as { promptTemplate: string }).promptTemplate, /version two/);
   assert.match((first.space_config_snapshot as unknown as { promptTemplate: string }).promptTemplate, /version one/);
 });

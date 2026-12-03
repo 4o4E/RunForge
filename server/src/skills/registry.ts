@@ -180,10 +180,16 @@ async function listSkillDirs(root: string): Promise<string[]> {
   return dirs.sort();
 }
 
+/** 随服务发布的目录；只读取入口名称，不为每次接纳 run 读取所有 Skill 正文。 */
+export async function listBuiltinSkillIds(): Promise<string[]> {
+  return (await listSkillDirs(BUILTIN_SOURCE_ROOT)).map((root) => `builtin:${basename(root)}`);
+}
+
 export async function loadBuiltinSkillDocuments(
-  builtinSourceRoot = BUILTIN_SOURCE_ROOT,
+  selected: readonly string[],
 ): Promise<BuiltinSkillDocument[]> {
-  return Promise.all((await listSkillDirs(builtinSourceRoot)).map(async (root) => {
+  const roots = (await listSkillDirs(BUILTIN_SOURCE_ROOT)).filter((root) => selected.includes(`builtin:${basename(root)}`));
+  return Promise.all(roots.map(async (root) => {
     const entry = await readSkillEntryDocument(root);
     const expectedName = basename(root);
     if (entry.name !== expectedName) {
@@ -195,6 +201,7 @@ export async function loadBuiltinSkillDocuments(
 
 export async function loadSkillIndex(
   workspaceRoot: string,
+  selected: readonly string[],
   builtinSourceRoot = BUILTIN_SOURCE_ROOT,
   spaceRoot = workspaceRoot,
 ): Promise<SkillIndexItem[]> {
@@ -206,6 +213,7 @@ export async function loadSkillIndex(
   const linkedNames = new Set<string>();
   for (const sourceDir of await listSkillDirs(builtinSourceRoot)) {
     const name = basename(sourceDir);
+    if (!selected.includes(`builtin:${name}`)) continue;
     linkedNames.add(name);
     const version = (await hashDir(sourceDir)).slice('sha256:'.length);
     const targetDir = join(materializedBuiltinRoot, name, version);
@@ -223,28 +231,13 @@ export async function loadSkillIndex(
 export function renderSkillCatalog(
   skills: ReadonlyArray<Pick<SkillIndexItem, 'id' | 'description'>>,
 ): string {
-  if (!skills.length) return '可用 Skills / Available skills: none';
+  if (!skills.length) return '';
   return [
-    '可用 Skills / Available skills:',
+    '可用 Skill（按需用 skill_activate 激活对应 ID；脚本和引用相对于 Skill root，只读，产物写到工作区）：',
     ...skills.map((skill) => `- ${skill.id}: ${skill.description}`),
   ].join('\n');
 }
 
-export function renderSkillSystemRules(): string {
-  return `Skill 使用规则 / Skill usage rules:
-- 初始 skill 列表只用于选择能力；需要某个 skill 时调用 skill_activate，并传入列表中的 id。
-- The initial skill list is for routing; call skill_activate with the listed id when a skill is needed.
-- 激活 skill 后，你会看到该 skill 的 name、root 和 instructions。
-- After a skill is activated, you will see its name, root, and instructions.
-- Skill 正文里的相对路径都以该 skill 的 root 为基准解析。
-- Resolve relative paths in skill instructions against that skill root.
-- references、assets、scripts 都是 root 下的普通文件，可用文件工具或 shell 按需读取。
-- references, assets, and scripts are normal files under root; inspect them with file tools or shell when needed.
-- 不要修改 skill 目录本身；输出文件写到会话的普通工作目录。Skill 由管理员发布，当前会话不能创建或修改。
-- Do not modify skill directories; write outputs to normal thread files. Skills are published by administrators, not by this thread.
-- 脚本执行必须遵守工具策略、沙箱、网络开关和输出截断。
-- Script execution must follow tool policy, sandboxing, network settings, and output limits.`;
-}
 
 export function selectSkill(skills: SkillIndexItem[], nameOrId: string): SkillIndexItem | undefined {
   const wanted = nameOrId.trim();
@@ -276,9 +269,3 @@ export async function activateSkillItem(skill: SkillIndexItem, workspaceRoot?: s
   return { skill, systemMessage };
 }
 
-export async function activateSkill(workspaceRoot: string, nameOrId: string): Promise<SkillActivation> {
-  const skills = await loadSkillIndex(workspaceRoot);
-  const skill = selectSkill(skills, nameOrId);
-  if (!skill) throw new Error(`未找到 skill: ${nameOrId}`);
-  return activateSkillItem(skill, workspaceRoot);
-}

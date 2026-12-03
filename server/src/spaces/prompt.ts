@@ -34,15 +34,19 @@ const RUN_COMPLETION_PROMPT = `- 计划里的最后一步如果是“汇报结�
 - 一旦已经输出无工具调用的完整最终正文，不要再调用 update_plan 只为关闭计划；运行时会结束 run，未完成的计划条目会保留为状态记录。`;
 const RESPONSE_STYLE_PROMPT = '- 回复要简洁；能合理假设时说明假设，不要频繁打断用户。';
 const ASK_USER_PROMPT = '- 需要用户补充信息时调用 ask_user，并明确表单约束：主回答必填时设置 required=true，必须选择的选项设置 option.required=true，不要要求用户在普通输入框里回答。';
-const MARKDOWN_OUTPUT_PROMPT = `- 默认使用 Markdown 输出；日常报告、表格、代码、Mermaid 图和 LaTeX 公式都直接写在 Markdown 中。
+const WEB_OUTPUT_PROMPT = '- Web 回复使用 Markdown；代码、公式和文件预览链接可直接写在正文中。';
+const LEGACY_MARKDOWN_PARAGRAPH = `- 默认使用 Markdown 输出；日常报告、表格、代码、Mermaid 图和 LaTeX 公式都直接写在 Markdown 中。
 - Mermaid 使用语言名为 "mermaid" 的 fenced code block；行内 LaTeX 公式使用 $...$，独立公式块使用 $$...$$。
 - Mermaid 节点 ID 只使用英文字母、数字和下划线；节点标签包含中文、空格、符号、HTML 换行、斜杠或 @ 时必须写成 node_id["标签"]。
 - 数据分析、对比、趋势、占比、流程和架构图优先用 Markdown 或 Mermaid 直接输出。`;
-const HTML_ARTIFACT_PROMPT = `- 仅在 Mermaid 或 Markdown 无法表达的图型、用户明确要求交互或独立页面，或需要筛选、排序、缩放、钻取等控件时，才生成 HTML artifact。
+const LEGACY_MARKDOWN_WITH_FILE_LINKS = LEGACY_MARKDOWN_PARAGRAPH.replace('\n',
+  '\n- 提到 workspace 内的文件时，必须使用 Markdown 链接语法，优先写 workspace 相对路径，例如 [server/src/agent/context.ts](server/src/agent/context.ts)。\n');
+const LEGACY_HTML_PARAGRAPH = `- 仅在 Mermaid 或 Markdown 无法表达的图型、用户明确要求交互或独立页面，或需要筛选、排序、缩放、钻取等控件时，才生成 HTML artifact。
 - 使用 shell 或文件写入工具在 workspace 下创建完整的 .html/.htm 文件，优先放在 artifacts/<描述性名称>.html；不要把完整 HTML 文档放进工具调用参数。
 - 创建 artifact 后，最终回答必须用 Markdown 链接语法说明产物路径。
 - 除非用户明确要求原始 JSON，否则不要把界面写成声明式 JSON 或组件树。`;
-const DATABASE_ACCESS_PROMPT = '- 涉及数据库、数据源、schema、库表、字段或数据统计时，必须先激活 database-access skill；不要使用宿主进程 DATABASE_URL、长期密码或服务端私密环境变量。';
+// 旧版默认模板已保存到空间配置；只移除平台生成的完整段落，不改写管理员自定义内容。
+const LEGACY_DATABASE_PARAGRAPH = '- 涉及数据库、数据源、schema、库表、字段或数据统计时，必须先激活 database-access skill；不要使用宿主进程 DATABASE_URL、长期密码或服务端私密环境变量。';
 export const IMAGE_INPUT_PROMPT = `图片理解规则：
 - 图片内容只能使用支持图片输入的多模态模型分析；不得安装或使用 OCR 作为替代，也不得根据文件名、路径或不可见的画面臆测内容。
 - file_read 或附件提示图片未进入模型时，不要声称已看见图片。尺寸或像素超限时，使用已有图片工具在当前工作区另存裁剪或缩放副本，再重新读取；长截图优先按顺序分段裁剪，保留全部内容和字迹清晰，不改写原图。无法处理时再明确告知用户实际限制。
@@ -67,13 +71,15 @@ const WORKSPACE_RUNTIME_PROMPT = `运行时文件系统上下文:
 - 工具策略: {{sandbox.mode}}；shell 后端配置: {{sandbox.backend}}；shell 保留容器范围开关: {{shell.hostPath}}；网络策略: {{network.mode}}。Linux Shell 始终通过 bwrap 保护托管资源只读；容器范围保留原有网络，完整隔离使用网络策略。容器 PATH 中已安装的命令默认可用，危险命令规则仅防误操作。
 - shell 是托管资源：优先用 shell_session_reuse/open 获取 session，再用 shell_exec 执行命令；wait=foreground 在工具内部等待终态，wait=background 仅启动并允许并行，随后 shell_poll 一次等待终态，必要时用 shell_kill 终止；UI 状态查询仍即时返回。
 - shell session 会长期记住当前目录；需要切换目录时直接执行 cd。`;
-const RUNTIME_RESOURCES_PROMPT = `运行时内部能力:
+const LEGACY_RESOURCE_PARAGRAPH = `运行时内部能力:
 - WORKLOAD_TOKEN 是本次 run 的短期能力令牌；只能在脚本或程序代码里作为 Authorization Bearer 使用，不要输出、记录日志或写入仓库文件。
 - RUNFORGE_WORKLOAD_SDK 指向 RunForge 注入的统一 SDK；业务脚本可以动态 import 该入口，不需要在插件目录安装 RunForge 依赖。
 - secrets.get(key) 按 key 读取当前 tenant 配置值；插件声明用于管理员配置和缺失提示，不构成插件级 Secret 权限。Secret 只能在脚本内部使用，不能输出到模型上下文、日志或文件。
 - SDK 的 resources.acquire 只负责换取短期数据库凭证和内部代理端点配置，不封装 chat、image 或 video 调用。
 - 调用 llm、image 或 video 代理时，使用凭证返回的 models[].id，通过请求体 model 或 modelId 选择模型；不要依赖平台内部 modelRef 或上游真实密钥。
 - 已启用运行资源: {{runtime.enabledCapabilities}}
+{{runtime.capabilityDetails}}`;
+const RUNTIME_RESOURCES_PROMPT = `脚本可导入 RUNFORGE_WORKLOAD_SDK，使用 resources.acquire 申请本次授权的资源。WORKLOAD_TOKEN、短期凭证和 secrets.get 的返回值仅在脚本内使用，不得输出、记录或写入文件。
 {{runtime.capabilityDetails}}`;
 
 function promptParts(mode: SpaceMode, customPrompt = ''): string[] {
@@ -83,9 +89,7 @@ function promptParts(mode: SpaceMode, customPrompt = ''): string[] {
     RUN_COMPLETION_PROMPT,
     RESPONSE_STYLE_PROMPT,
     mode === 'web' ? ASK_USER_PROMPT : '',
-    MARKDOWN_OUTPUT_PROMPT,
-    HTML_ARTIFACT_PROMPT,
-    DATABASE_ACCESS_PROMPT,
+    mode === 'web' ? WEB_OUTPUT_PROMPT : '',
     customPrompt,
     mode === 'external' ? EXTERNAL_MODE_PROMPT : '',
     '{{skills.catalog}}',
@@ -101,7 +105,7 @@ export function defaultPromptTemplate(mode: SpaceMode, customPrompt = ''): strin
   return promptParts(mode, customPrompt).join('\n\n');
 }
 
-export function validatePromptTemplate(value: string): string {
+export function validatePromptTemplate(value: string, legacyMode?: SpaceMode): string {
   const placeholders = [...value.matchAll(ANY_PLACEHOLDER_PATTERN)];
   const unknown = placeholders
     .map((match) => match[1].trim())
@@ -110,6 +114,18 @@ export function validatePromptTemplate(value: string): string {
   const remainder = value.replace(ANY_PLACEHOLDER_PATTERN, '');
   if (remainder.includes('{{') || remainder.includes('}}')) {
     throw new Error('提示词包含格式错误的占位符');
+  }
+  if (legacyMode) {
+    return value.split('\n\n').flatMap((part) => {
+      switch (part.trim()) {
+        case LEGACY_MARKDOWN_WITH_FILE_LINKS:
+        case LEGACY_MARKDOWN_PARAGRAPH: return legacyMode === 'web' ? [WEB_OUTPUT_PROMPT] : [];
+        case LEGACY_HTML_PARAGRAPH:
+        case LEGACY_DATABASE_PARAGRAPH: return [];
+        case LEGACY_RESOURCE_PARAGRAPH: return [RUNTIME_RESOURCES_PROMPT];
+        default: return [part];
+      }
+    }).join('\n\n').trim();
   }
   return value.trim();
 }

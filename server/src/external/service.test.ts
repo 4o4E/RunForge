@@ -91,7 +91,7 @@ const resolvedConfig = {
       contextBudget: 50_000,
       contextBudgetSource: 'model-settings',
     },
-    capabilities: { tools: [], mcpServers: [], businessPlugins: [], runtime: [] },
+    capabilities: { tools: [], mcpServers: [], builtinSkills: [], businessPlugins: [], runtime: [] },
     external: { allowTrustedPrompt: true, allowNextStep: false },
   },
   runtimeCapabilitiesSnapshot: {

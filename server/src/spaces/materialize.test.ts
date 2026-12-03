@@ -20,6 +20,7 @@ function capabilityCatalog(): TenantSpaceCapabilityCatalog {
       label: 'Model A',
     }],
     toolNames: ['file_read'],
+    builtinSkills: [],
     mcpServerIds: ['docs'],
     mcpServers: [{ id: 'docs', label: 'Docs' }],
     businessPluginIds: [],
@@ -68,6 +69,7 @@ test('旧空间配置只转换一次，转换后的能力副本不跟随目录�
     tools: ['file_read'],
     mcpServers: ['docs'],
     businessPlugins: [],
+    builtinSkills: [],
     runtime: ['image'],
   });
   assert.equal(first.config_version, 2);
@@ -131,6 +133,25 @@ test('能力列表完整的 schemaVersion=1 空间也会保存单一提示词模
   const space = await store.findSpace(provisioned.tenant.id, provisioned.defaultSpace.id);
   assert.equal((space?.config as { schemaVersion?: number }).schemaVersion, 3);
   assert.match((space?.config as { promptTemplate: string }).promptTemplate, /旧空间提示词/);
+  assert.equal(await materializeLegacySpaceConfigs(store, service), 0);
+});
+
+test('已固定的旧空间补充内置选择时保留已停用插件，不依赖当前目录', async () => {
+  const store = new MemoryStore();
+  const prior = {
+    schemaVersion: 3, promptTemplate: '管理员模板',
+    model: { defaultModelRef: 'main:old', allowedModelRefs: ['main:old'], contextBudget: null },
+    capabilities: { tools: ['file_read'], mcpServers: [], businessPlugins: ['retired-plugin'], runtime: [] },
+    external: { allowTrustedPrompt: false, allowNextStep: false, allowUserFiles: false },
+  };
+  const { tenant, defaultSpace } = await store.createTenantWithOwner({
+    id: 'tn_retired', name: 'Retired', ownerEmail: 'owner@retired.test', ownerPasswordHash: 'test-only',
+    settingsTemplate: [], defaultSpaceConfig: prior,
+  });
+  const service = new SpaceConfigService(async () => capabilityCatalog());
+  assert.equal(await materializeLegacySpaceConfigs(store, service), 1);
+  const space = await store.findSpace(tenant.id, defaultSpace.id);
+  assert.deepEqual(space?.config, { ...prior, capabilities: { ...prior.capabilities, builtinSkills: [] } });
   assert.equal(await materializeLegacySpaceConfigs(store, service), 0);
 });
 

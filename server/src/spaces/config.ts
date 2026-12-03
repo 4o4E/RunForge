@@ -34,10 +34,10 @@ import type { BusinessPluginDefinition } from '../businessPlugins/types.js';
 import { createSpaceRuntimeLock } from '../plugins/lock.js';
 import type { JsonValue, SpaceRuntimeLock } from '../plugins/types.js';
 import {
+  listBuiltinSkillIds,
   loadBuiltinSkillDocuments,
   readSkillEntryDocument,
   renderSkillCatalog,
-  renderSkillSystemRules,
 } from '../skills/registry.js';
 import { probeMcpServer } from '../mcp/client.js';
 import { renderMcpCatalog, renderMcpSystemRules } from '../mcp/client.js';
@@ -65,6 +65,7 @@ export interface TenantSpaceCapabilityCatalog {
   toolNames: string[];
   mcpServerIds: string[];
   mcpServers: Array<{ id: string; label: string; description?: string }>;
+  builtinSkills: string[];
   businessPluginIds: string[];
   businessPlugins: Array<{ id: string; label: string; description: string; contentHash: string; dependencies?: string[] }>;
   businessPluginDefinitions: BusinessPluginDefinition[];
@@ -88,6 +89,7 @@ export interface RunSpaceConfigSnapshot {
   capabilities: {
     tools: string[];
     mcpServers: string[];
+    builtinSkills: string[];
     businessPlugins: string[];
     runtime: RuntimeCapabilityName[];
   };
@@ -154,10 +156,10 @@ function expandBusinessPluginSelection(
   return ordered;
 }
 
-function normalizeParsedConfig(config: SpaceConfig): SpaceConfig {
+function normalizeParsedConfig(config: SpaceConfig, legacyMode?: SpaceMode): SpaceConfig {
   return {
     ...config,
-    promptTemplate: validatePromptTemplate(config.promptTemplate),
+    promptTemplate: validatePromptTemplate(config.promptTemplate, legacyMode),
     model: {
       ...config.model,
       allowedModelRefs: unique(config.model.allowedModelRefs),
@@ -165,6 +167,7 @@ function normalizeParsedConfig(config: SpaceConfig): SpaceConfig {
     capabilities: {
       tools: unique(config.capabilities.tools),
       mcpServers: unique(config.capabilities.mcpServers),
+      builtinSkills: unique(config.capabilities.builtinSkills),
       businessPlugins: unique(config.capabilities.businessPlugins),
       runtime: [...new Set(config.capabilities.runtime)],
     },
@@ -206,7 +209,9 @@ export function normalizeSpaceConfig(value: unknown, mode: SpaceMode = 'web'): S
     throw new SpaceConfigError(`${path}${issue?.message ?? '空间配置格式无效'}`);
   }
   try {
-    return normalizeParsedConfig(parsed.data);
+    const legacy = raw && typeof raw === 'object' && 'capabilities' in raw
+      && raw.capabilities && typeof raw.capabilities === 'object' && !('builtinSkills' in raw.capabilities);
+    return normalizeParsedConfig(parsed.data, legacy ? mode : undefined);
   } catch (error) {
     throw new SpaceConfigError((error as Error).message);
   }
@@ -272,6 +277,7 @@ async function loadCatalogFromTenant(tenantId: string): Promise<TenantSpaceCapab
       }],
       toolNames: builtinToolNames(),
       mcpServerIds: [],
+      builtinSkills: await listBuiltinSkillIds(),
       mcpServers: [],
       businessPluginIds: [],
       businessPlugins: [],
@@ -305,6 +311,7 @@ async function loadCatalogFromTenant(tenantId: string): Promise<TenantSpaceCapab
     modelRefs: models.map((model) => model.ref),
     modelOptions: models,
     toolNames: builtinToolNames(),
+    builtinSkills: await listBuiltinSkillIds(),
     mcpServerIds: enabledMcpServers.map((server) => server.id),
     mcpServers: enabledMcpServers.map((server) => ({
       id: server.id,
@@ -435,6 +442,7 @@ export class SpaceConfigService {
       models: catalog.modelOptions,
       tools: catalog.toolNames,
       mcpServers: catalog.mcpServers.map(({ id, label }) => ({ id, label })),
+      builtinSkills: catalog.builtinSkills,
       businessPlugins: catalog.businessPlugins,
       runtimeCapabilities: catalog.runtimeCapabilities,
     };
@@ -450,7 +458,7 @@ export class SpaceConfigService {
     const [catalog, toolSettings, builtinSkills] = await Promise.all([
       this.loadCatalog(tenantId),
       getSystemToolSettings(),
-      loadBuiltinSkillDocuments(),
+      loadBuiltinSkillDocuments(config.capabilities.builtinSkills),
     ]);
     const selectedMcpServerIds = selectValues(
       config.capabilities.mcpServers,
@@ -511,7 +519,6 @@ export class SpaceConfigService {
     }
     const capabilitySnapshot = runtimeSnapshot(catalog, selectedRuntimeCapabilities);
     const runtimeValues = runtimeCapabilityPromptValues(capabilitySnapshot);
-    const allowedCapabilities = capabilitySnapshot.allowedCapabilities.join(', ') || '无';
     const userFilesMapped = process.platform === 'linux'
       && usesShellSessionIsolation(toolSettings.sandboxBackend, toolSettings.shellUseHostPath);
 
@@ -525,21 +532,16 @@ export class SpaceConfigService {
         'sandbox.backend': toolSettings.sandboxBackend,
         'shell.hostPath': toolSettings.shellUseHostPath ? '是' : '否',
         'network.mode': toolSettings.network,
-        'skills.catalog': [
-          renderSkillSystemRules(),
-          renderSkillCatalog(skills),
-        ].join('\n\n'),
+        'skills.catalog': renderSkillCatalog(skills),
         'mcp.catalog': [renderMcpSystemRules(), renderMcpCatalog({ servers: mcpServers })].join('\n\n'),
         'runtime.environment': [
           '统一运行资源环境（run 级）:',
           '- WORKLOAD_TOKEN=[运行时生成的短期能力令牌]',
           '- RUNFORGE_RUNTIME_API_BASE=[运行时资源接口地址]',
-          '- DATASOURCE_ID=[运行时根据已授权数据源决定]',
-          '- DATASOURCE_PROFILE=[运行时只读权限配置]',
-          '- allowedDatasourceIds=[运行时根据租户授权和空间能力决定]',
-          `- allowedCapabilities=${allowedCapabilities}`,
-          '- WORKLOAD_TOKEN 只用于换取本次运行的短期凭证和内部能力代理配置。',
-          '- 数据库命令通过 database-access helper 换取本次运行的短期凭证。',
+          ...(selectedRuntimeCapabilities.includes('datasource.credentials') ? [
+            '- DATASOURCE_ID=[运行时根据已授权数据源决定]',
+            '- DATASOURCE_PROFILE=[本次运行的只读权限配置]',
+          ] : []),
         ].join('\n'),
         'runtime.enabledCapabilities': runtimeValues.enabledCapabilities,
         'runtime.capabilityDetails': runtimeValues.capabilityDetails,
@@ -572,7 +574,7 @@ export class SpaceConfigService {
     const definitions = new Map(
       catalog.businessPluginDefinitions.map((definition) => [definition.manifest.id, definition]),
     );
-    const skills: SpaceDebugView['skills'] = (await loadBuiltinSkillDocuments()).map((skill) => ({
+    const skills: SpaceDebugView['skills'] = (await loadBuiltinSkillDocuments(config.capabilities.builtinSkills)).map((skill) => ({
       id: skill.id,
       name: skill.name,
       description: skill.description,
@@ -731,6 +733,7 @@ export class SpaceConfigService {
     const tools = selectValues(config.capabilities.tools, catalog.toolNames, '工具')
       .filter((tool) => mode !== 'external' || tool !== 'ask_user');
     const mcpServers = selectValues(config.capabilities.mcpServers, catalog.mcpServerIds, 'MCP Server');
+    const builtinSkills = selectValues(config.capabilities.builtinSkills, catalog.builtinSkills, '内置 Skill');
     const selectedBusinessPlugins = selectValues(
       config.capabilities.businessPlugins,
       catalog.businessPluginIds,
@@ -742,6 +745,9 @@ export class SpaceConfigService {
       catalog.runtimeCapabilities,
       '运行时能力',
     ) as RuntimeCapabilityName[];
+    if (builtinSkills.includes('builtin:database-access') && !runtime.includes('datasource.credentials')) {
+      throw new SpaceConfigError('database-access 需要空间授权 datasource.credentials');
+    }
     const definitions = new Map(catalog.businessPluginDefinitions.map((definition) => [definition.manifest.id, definition]));
     const requiredRuntime = new Set<RuntimeCapabilityName>();
     for (const pluginId of businessPlugins) {
@@ -771,7 +777,7 @@ export class SpaceConfigService {
           ? 'space-config'
           : defaultContext.contextBudgetSource,
       },
-      capabilities: { tools, mcpServers, businessPlugins, runtime },
+      capabilities: { tools, mcpServers, builtinSkills, businessPlugins, runtime },
       external: { ...config.external },
     };
   }

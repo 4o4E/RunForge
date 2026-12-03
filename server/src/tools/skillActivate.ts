@@ -1,5 +1,4 @@
 import type { Tool } from './types.js';
-import { activateSkill } from '../skills/registry.js';
 
 export const skillActivateTool: Tool = {
   name: 'skill_activate',
@@ -11,15 +10,7 @@ export const skillActivateTool: Tool = {
     },
     required: ['id'],
   },
-  async run(args, ctx) {
-    const settings = ctx?.settings;
-    if (!settings) return '缺少工具运行设置，无法定位 workspaceRoot';
-    const name = String(args.id ?? args.name ?? '');
-    try {
-      const activated = await activateSkill(settings.workspaceRoot, name);
-      return `已激活 skill ${activated.skill.name}。`;
-    } catch (err) {
-      return `激活 skill 失败：${(err as Error).message}`;
-    }
+  async run() {
+    throw new Error('skill_activate 只能由当前 run 根据空间授权执行');
   },
 };

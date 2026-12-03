@@ -28,8 +28,8 @@ test('内置 Skill 和 SDK 按空间共享，会话内自建 Skill 不进入目�
       '---', 'name: self-authored', 'description: Not published.', '---', '', '# Private',
     ].join('\n'));
 
-    const firstIndex = await loadSkillIndex(first, builtinSource, spaceRoot);
-    const secondIndex = await loadSkillIndex(second, builtinSource, spaceRoot);
+    const firstIndex = await loadSkillIndex(first, ['builtin:sample'], builtinSource, spaceRoot);
+    const secondIndex = await loadSkillIndex(second, ['builtin:sample'], builtinSource, spaceRoot);
     assert.deepEqual(firstIndex.map((item) => item.id), ['builtin:sample']);
     assert.deepEqual(secondIndex.map((item) => item.id), ['builtin:sample']);
     assert.equal(firstIndex[0].description, 'Shared skill with a folded description.');
@@ -40,6 +40,9 @@ test('内置 Skill 和 SDK 按空间共享，会话内自建 Skill 不进入目�
     assert.equal((await readlink(firstLink)).startsWith('/'), false);
     assert.equal(await realpath(firstLink), await realpath(secondLink));
     assert.doesNotMatch(await readFile(join(firstLink, 'SKILL.md'), 'utf8'), /@internal/);
+    assert.deepEqual(await loadSkillIndex(first, [], builtinSource, spaceRoot), []);
+    await assert.rejects(lstat(firstLink), { code: 'ENOENT' });
+    assert.match(await readFile(join(secondLink, 'SKILL.md'), 'utf8'), /Shared/);
 
     const firstSdk = await materializeWorkloadSdk(first, spaceRoot);
     const secondSdk = await materializeWorkloadSdk(second, spaceRoot);
@@ -76,14 +79,14 @@ test('物化保留文件权限和脚本执行位，重复准备与版本切换�
     await chmod(join(outside, 'note.txt'), 0o640);
     await symlink(outside, join(source, 'user-link'), 'dir');
     const originalMode = (await stat(join(source, 'SKILL.md'))).mode;
-    const first = (await loadSkillIndex(workspaceRoot, sourceRoot, spaceRoot))[0];
+    const first = (await loadSkillIndex(workspaceRoot, ['builtin:sample'], sourceRoot, spaceRoot))[0];
     const firstTarget = await realpath(first.root);
     assert.equal((await stat(join(firstTarget, 'SKILL.md'))).mode, originalMode);
     assert.equal((await stat(join(firstTarget, 'run.sh'))).mode & 0o111, 0o111);
     assert.equal((await stat(firstTarget)).mode & 0o111, 0o111);
     assert.equal((await stat(join(outside, 'note.txt'))).mode & 0o777, 0o640);
     assert.equal((await stat(join(source, 'SKILL.md'))).mode, originalMode);
-    assert.equal(await realpath((await loadSkillIndex(workspaceRoot, sourceRoot, spaceRoot))[0].root), firstTarget);
+    assert.equal(await realpath((await loadSkillIndex(workspaceRoot, ['builtin:sample'], sourceRoot, spaceRoot))[0].root), firstTarget);
     const sdk = await materializeWorkloadSdk(workspaceRoot, spaceRoot);
     assert.equal(await materializeWorkloadSdk(workspaceRoot, spaceRoot), sdk);
 
@@ -100,12 +103,12 @@ test('物化保留文件权限和脚本执行位，重复准备与版本切换�
     assert.equal(await readFile(join(workspaceRoot, 'out.json'), 'utf8'), '{}');
 
     await writeFile(join(source, 'SKILL.md'), '---\nname: sample\ndescription: 示例\n---\n第二版');
-    const second = (await loadSkillIndex(workspaceRoot, sourceRoot, spaceRoot))[0];
+    const second = (await loadSkillIndex(workspaceRoot, ['builtin:sample'], sourceRoot, spaceRoot))[0];
     assert.notEqual(await realpath(second.root), firstTarget);
     assert.match(await readFile(join(firstTarget, 'SKILL.md'), 'utf8'), /第一版/);
     assert.match(await readFile(join(second.root, 'SKILL.md'), 'utf8'), /第二版/);
     await rm(source, { recursive: true });
-    assert.deepEqual(await loadSkillIndex(workspaceRoot, sourceRoot, spaceRoot), []);
+    assert.deepEqual(await loadSkillIndex(workspaceRoot, [], sourceRoot, spaceRoot), []);
   } finally {
     await rm(base, { recursive: true, force: true });
   }

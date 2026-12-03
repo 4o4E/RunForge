@@ -40,6 +40,7 @@ test('space API: 管理权限、可见名单、execution user 和永久删除语
     assert.ok(options.defaultModelRef);
     assert.ok(options.models.some((model) => model.ref === options.defaultModelRef));
     assert.ok(options.tools.includes('file_read'));
+    assert.ok(options.builtinSkills.includes('builtin:chart-selection'));
 
     const createdWebResponse = await fetch(`${base}/spaces`, {
       method: 'POST',
@@ -62,7 +63,7 @@ test('space API: 管理权限、可见名单、execution user 和永久删除语
       tool.name === 'file_read'
       && (tool.parameters.properties as Record<string, unknown>).path !== undefined
     )));
-    assert.ok(ownerDebug.skills.some((skill) => skill.id.startsWith('builtin:') && skill.content.length > 0));
+    assert.deepEqual(ownerDebug.skills, []);
 
     const ownerPlaceholdersResponse = await fetch(
       `${base}/spaces/${webSpace.id}/prompt-placeholders`,
@@ -74,7 +75,7 @@ test('space API: 管理权限、可见名单、execution user 和永久删除语
     assert.ok(ownerPlaceholders.placeholders.some((item) => (
       item.key === 'skills.catalog'
       && item.token === '{{skills.catalog}}'
-      && item.content.includes('Available skills')
+      && item.content === ''
     )));
 
     const memberDebugResponse = await fetch(`${base}/spaces/${webSpace.id}/debug`, { headers: bearer(memberToken) });

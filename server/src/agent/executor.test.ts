@@ -429,6 +429,46 @@ test('executeRun: 空业务插件选择会清理工作目录中的旧插件链�
   }
 });
 
+test('内置选择控制真实请求、激活与会话文件，按需目录随下一轮工具变化', async () => {
+  const store = new MemoryStore();
+  const thread = await store.createThread(scope);
+  for (const mode of ['web', 'external'] as const) {
+    const web = mode === 'web';
+    const run = await store.createRun(scope, thread.id, '用图表说明结果', {
+      spaceConfigSnapshot: {
+        schemaVersion: 3, spaceId: thread.space_id, mode, promptTemplate: '{{skills.catalog}}',
+        model: { modelRef: 'main:model-a', allowedModelRefs: ['main:model-a'], contextWindow: 40000, contextBudget: 20000, contextBudgetSource: 'space-config' },
+        capabilities: { builtinSkills: web ? ['builtin:chart-selection'] : [], tools: ['skill_activate', 'file_read'], mcpServers: [], businessPlugins: [], runtime: [] },
+        external: { allowTrustedPrompt: false, allowNextStep: false, ...(!web && { toolLoading: { mode: 'on_demand', initialTools: ['skill_activate'] } }) },
+      },
+    });
+    let turns = 0;
+    await executeRun(run.id, { store, hardStepCap: 3, toolSettings: testToolSettings(), publish: () => {},
+      provider: { name: 'observe-selection', async completeStream(messages, tools) {
+        const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n');
+        assert.equal(existsSync(join(testWorkspace, '.agents/skills/chart-selection/SKILL.md')), web);
+        assert.equal(system.includes('右侧工作文件预览面板'), web);
+        assert.equal(system.includes('builtin:chart-selection'), web);
+        assert.equal(system.includes('- skill_activate:'), false);
+        if (++turns === 1) {
+          assert.equal(system.includes('- file_read:'), !web);
+          return { content: null, toolCalls: [
+            { id: 'chart', name: 'skill_activate', arguments: '{"id":"builtin:chart-selection"}' },
+            ...(!web ? [{ id: 'read', name: 'tools_activate', arguments: '{"names":["file_read"]}' }] : []),
+          ] };
+        }
+        assert.equal(system.includes('# Chart Selection'), web);
+        assert.equal(messages.some((m) => m.role === 'tool' && m.content?.includes('未找到 skill')), !web);
+        assert.ok(tools.some((t) => t.name === 'file_read'));
+        assert.doesNotMatch(system, /- file_read:/);
+        return { content: '完成', toolCalls: [] };
+      } },
+    });
+    assert.equal((await store.getRun(scope, run.id))?.output, '完成');
+    assert.equal(turns, 2);
+  }
+});
+
 test('executeRun: external 空间即使模型伪造 ask_user 调用也不会进入等待状态', async () => {
   const store = new MemoryStore();
   const thread = await store.createThread(scope);
@@ -504,6 +544,9 @@ test('executeRun: 正常结束前原子吸收 next_step 输入并继续下一轮
     name: 'external-next-step',
     async completeStream(messages) {
       turn += 1;
+      const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n');
+      assert.doesNotMatch(system, /右侧工作文件预览面板|builtin:chart-selection/);
+      assert.match(system, /图片理解规则/);
       assert.equal(materializations, turn, 'provider 调用前应完成当前输入的 artifact materialize');
       if (turn === 1) {
         firstTurnSawArtifact = messages.some((message) => message.role === 'user' && message.content?.includes('ar_executor_input'));
@@ -528,7 +571,7 @@ test('executeRun: 正常结束前原子吸收 next_step 输入并继续下一轮
         contextBudget: 20_000,
         contextBudgetSource: 'space-config',
       },
-      capabilities: { tools: [], mcpServers: [], runtime: [] },
+      capabilities: { tools: [], mcpServers: [], builtinSkills: [], runtime: [] },
       external: { allowTrustedPrompt: false, allowNextStep: true },
     },
   });
@@ -860,6 +903,7 @@ test('executeRun: injects the current workspace root into the LLM context', asyn
   assert.match(systemText, /\/home\/user/);
   assert.match(systemText, /\/tmp/);
   assert.match(systemText, /临时产物和当前会话文件写入工作区/);
+  assert.match(systemText, /右侧工作文件预览面板/);
   assert.match(systemText, /用户跨会话文件目录: 已禁用/);
 });
 

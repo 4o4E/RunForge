@@ -27,6 +27,7 @@ interface Draft {
   allowedModelRefs: string[];
   tools: string[];
   mcpServers: string[];
+  builtinSkills: string[];
   businessPlugins: string[];
   runtime: RuntimeCapabilityName[];
   allowTrustedPrompt: boolean;
@@ -56,6 +57,7 @@ function initialDraft(space: SpaceSummary | null, options: SpaceOptions | null):
     allowedModelRefs: config?.model.allowedModelRefs ?? options?.models.map((model) => model.ref) ?? [],
     tools: config?.capabilities.tools ?? options?.tools ?? [],
     mcpServers: config?.capabilities.mcpServers ?? options?.mcpServers.map((server) => server.id) ?? [],
+    builtinSkills: config?.capabilities.builtinSkills ?? [],
     businessPlugins: config?.capabilities.businessPlugins ?? [],
     runtime: config?.capabilities.runtime ?? options?.runtimeCapabilities ?? [],
     allowTrustedPrompt: config?.external.allowTrustedPrompt ?? false,
@@ -226,6 +228,10 @@ export function SpaceEditor({ space, options, users, saving, error, onCancel, on
   const unavailableBusinessPlugins = draft.businessPlugins.filter(
     (id) => !(options?.businessPlugins ?? []).some((plugin) => plugin.id === id),
   );
+  const builtinSkillValues = includeUnavailable(
+    (options?.builtinSkills ?? []).map((id) => ({ id, label: id.replace(/^builtin:/, '') })),
+    draft.builtinSkills,
+  );
   const unavailableRuntime = unavailableIds(options?.runtimeCapabilities ?? [], draft.runtime);
   const defaultModelInvalid = !draft.allowedModelRefs.includes(draft.defaultModelRef);
   const explicitModelsEmpty = draft.allowedModelRefs.length === 0;
@@ -237,6 +243,7 @@ export function SpaceEditor({ space, options, users, saving, error, onCancel, on
     && unavailableModels.length === 0
     && unavailableTools.length === 0
     && unavailableMcpServers.length === 0
+    && unavailableIds(options?.builtinSkills ?? [], draft.builtinSkills).length === 0
     && unavailableBusinessPlugins.length === 0
     && unavailableRuntime.length === 0
     && !saving;
@@ -253,6 +260,7 @@ export function SpaceEditor({ space, options, users, saving, error, onCancel, on
       capabilities: {
         tools: draft.tools.filter((tool) => availableTools.includes(tool)),
         mcpServers: draft.mcpServers,
+        builtinSkills: draft.builtinSkills,
         businessPlugins: draft.businessPlugins,
         runtime: draft.runtime,
       },
@@ -409,6 +417,10 @@ export function SpaceEditor({ space, options, users, saving, error, onCancel, on
             {unavailableMcpServers.length > 0 && (
               <div className="text-xs text-destructive">当前不可用的 MCP Server 必须取消选择后才能保存空间。</div>
             )}
+          </CapabilitySection>
+
+          <CapabilitySection label="内置 Skill" description="勾选后可在该空间的任务中按需激活。">
+            <OptionGrid values={builtinSkillValues} selected={draft.builtinSkills} onChange={(builtinSkills) => setDraft({ ...draft, builtinSkills })} />
           </CapabilitySection>
 
           <div className="grid gap-2 rounded-md border p-3">
